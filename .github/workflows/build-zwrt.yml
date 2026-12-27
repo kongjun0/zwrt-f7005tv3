@@ -1,0 +1,159 @@
+name: Build ZWRT for F7005TV3
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "同时编译全部 kmod 并打包（自建 kmod 源用）"
+        type: boolean
+        default: false
+  # 如需每周自动同步上游并发布，取消下面两行注释
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Verify target device in config
+        run: |
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y$' configs/f7005tv3.config \
+            || { echo "ERROR: 机型不是 zte_f7005tv3，拒绝编译以免误刷！"; exit 1; }
+          echo "目标机型确认：zte_f7005tv3 (ZTE ZXHN F7005TV3)"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-f7005tv3-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-f7005tv3-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-f7005tv3-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-f7005tv3-ccache-
+
+      - name: Add custom feeds / plugins (optional)
+        working-directory: zwrt
+        run: |
+          # 追加第三方插件源示例：
+          # echo "src-git extra https://github.com/<owner>/<repo>.git" >> feeds.conf.default
+          # 克隆单个插件示例：
+          # mkdir -p package/custom
+          # git clone --depth=1 https://github.com/<owner>/<plugin-repo>.git package/custom/<plugin-repo>
+          true
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          cp configs/f7005tv3.config zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          if [ "${ALL_KMODS}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
+          fi
+          cd zwrt
+          make defconfig
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y$' .config \
+            || { echo "ERROR: defconfig 后机型变化，终止！"; exit 1; }
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: Collect artifacts
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          mkdir -p release
+          # 只收集 zte_f7005tv3 的镜像，防止误发其他机型固件
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            -name '*zte_f7005tv3*' -exec cp -v {} release/ \;
+          [ -n "$(ls -A release/)" ] || { echo "ERROR: 未找到 zte_f7005tv3 固件产物！"; exit 1; }
+          if [ "${ALL_KMODS}" = "true" ] && [ -d zwrt/bin/targets/zte/zx279133/packages ]; then
+            tar -C zwrt/bin/targets/zte/zx279133 -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          fi
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT F7005TV3 ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - 机型：ZTE ZXHN F7005TV3（`zte_f7005tv3`，电信 10G-EPON，无 Wi-Fi）
+            - 分区：16MiB kernel @0x01700000 + 216MiB ubi @0x02700000
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Config: `configs/f7005tv3.config`
+            - 刷机前请备份 mtd0~5 只读分区，严禁套用 F7005MV3 的分区偏移
+          files: release/*
